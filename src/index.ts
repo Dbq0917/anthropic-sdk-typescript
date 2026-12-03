@@ -54,3 +54,4 @@ export type {
   ParseableMessageCreateParams,
   ExtractParsedContentFromParams,
 } from './lib/parser';
+export type { MessageFragment } from './lib/MessageStream';

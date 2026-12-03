@@ -1,10 +1,11 @@
 import Anthropic, { APIConnectionError, APIUserAbortError } from '@anthropic-ai/sdk';
-import { MessageStream } from '@anthropic-ai/sdk/lib/MessageStream';
+import { MessageStream, type MessageFragment } from '@anthropic-ai/sdk/lib/MessageStream';
 import {
   Message,
   MessageDeltaUsage,
   MessageStreamEvent,
   RawMessageDeltaEvent,
+  TextBlock,
 } from '@anthropic-ai/sdk/resources/messages';
 import * as partialJsonParser from '@anthropic-ai/sdk/_vendor/partial-json-parser/parser';
 import { mockFetch } from '../lib/mock-fetch';
@@ -557,5 +558,239 @@ describe('MessageStream class', () => {
       throw new Error('mock request error');
     });
     await expect(stream).rejects.toThrow(APIConnectionError);
+  });
+});
+
+describe('MessageStream 断流续接 (stream break and resume)', () => {
+  const encoder = new TextEncoder();
+
+  function newlineJsonBody(events: MessageStreamEvent[]): string {
+    return events.map((event) => JSON.stringify(event)).join('\n');
+  }
+
+  function newlineJsonStream(events: MessageStreamEvent[], failure?: Error): ReadableStream<Uint8Array> {
+    const chunks = events.map((event) => encoder.encode(`${JSON.stringify(event)}\n`));
+    let index = 0;
+    return new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (index < chunks.length) {
+          controller.enqueue(chunks[index]!);
+          index += 1;
+        } else if (failure) {
+          controller.error(failure);
+        } else {
+          controller.close();
+        }
+      },
+    });
+  }
+
+  function textTurnEvents(options: {
+    id: string;
+    texts: string[];
+    complete?: boolean;
+  }): MessageStreamEvent[] {
+    const message: Message = {
+      id: options.id,
+      container: null,
+      content: [],
+      diagnostics: { cache_miss_reason: null },
+      model: 'claude-opus-4-8',
+      role: 'assistant',
+      stop_details: null,
+      stop_reason: null,
+      stop_sequence: null,
+      type: 'message',
+      usage: {
+        cache_creation: null,
+        cache_creation_input_tokens: null,
+        cache_read_input_tokens: null,
+        inference_geo: null,
+        input_tokens: 10,
+        output_tokens: options.texts.join('').length,
+        output_tokens_details: null,
+        server_tool_use: null,
+        service_tier: 'standard',
+        speed: null,
+      },
+    };
+
+    const events: MessageStreamEvent[] = [
+      { type: 'message_start', message },
+      {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'text', text: '', citations: null },
+      },
+      ...options.texts.map(
+        (text): MessageStreamEvent => ({
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text },
+        }),
+      ),
+      { type: 'content_block_stop', index: 0 },
+    ];
+
+    if (options.complete) {
+      events.push({
+        type: 'message_delta',
+        delta: {
+          stop_reason: 'end_turn',
+          stop_sequence: null,
+          container: null,
+          stop_details: null,
+        },
+        usage: {
+          cache_creation_input_tokens: null,
+          cache_read_input_tokens: null,
+          input_tokens: null,
+          output_tokens: options.texts.join('').length,
+          output_tokens_details: null,
+          server_tool_use: null,
+        },
+      });
+      events.push({ type: 'message_stop' });
+    }
+
+    return events;
+  }
+
+  function fragmentText(fragment: MessageFragment | undefined): string {
+    const block = fragment?.content[0];
+    return block && block.type === 'text' ? block.text : '';
+  }
+
+  function messageText(message: Message | undefined): string {
+    const block = message?.content[0];
+    return block && block.type === 'text' ? block.text : '';
+  }
+
+  it('saves the current half-reply as a growing shared readonly fragment across break and resume', async () => {
+    // 第一轮：试衣间语音追问，地铁隧道里连接被重置，只收到半句。
+    const brokenTexts = ['这件', '卡其色', '风衣', '很'];
+    const brokenEvents = textTurnEvents({ id: 'msg_mall_break_01', texts: brokenTexts });
+
+    const cumulativeTextSnapshots: string[] = [];
+    const frontendSnapshots: Message[] = [];
+    const archiveSnapshots: Message[] = [];
+    const stream = MessageStream.fromReadableStream(
+      newlineJsonStream(brokenEvents, new Error('connection reset in the subway tunnel')),
+    );
+    stream.on('text', (_delta, textSnapshot) => cumulativeTextSnapshots.push(textSnapshot));
+    // 前端渲染层与存档层各自挂在同一个 streamEvent 快照上（共用一份快照）。
+    stream.on('streamEvent', (_event, snapshot) => frontendSnapshots.push(snapshot));
+    stream.on('streamEvent', (_event, snapshot) => archiveSnapshots.push(snapshot));
+    stream.on('error', () => {});
+
+    await expect(stream.done()).rejects.toThrow('connection reset in the subway tunnel');
+
+    // 随数据长：累积文本随每个 delta 增长，每个半句只折叠一次，没有重头再扫造成的重复。
+    expect(cumulativeTextSnapshots).toEqual(['这件', '这件卡其色', '这件卡其色风衣', '这件卡其色风衣很']);
+    expect(cumulativeTextSnapshots.map((text) => text.length)).toEqual([2, 5, 7, 8]);
+    expect(fragmentText(stream.fragment)).toBe('这件卡其色风衣很');
+    expect(fragmentText(stream.fragment)).toHaveLength(
+      brokenTexts.reduce((total, text) => total + text.length, 0),
+    );
+
+    // 共用快照：两个消费方在流式期间拿到同一活快照，断流后读到同一份冻结残篇。
+    expect(frontendSnapshots.length).toBeGreaterThan(0);
+    expect(frontendSnapshots.at(-1)).toBe(archiveSnapshots.at(-1));
+    expect(fragmentText(stream.fragment)).toBe(messageText(frontendSnapshots.at(-1)));
+
+    const frontendFragment = stream.fragment;
+    const archiveFragment = stream.fragment;
+    expect(frontendFragment).toBe(archiveFragment);
+    expect(Object.isFrozen(stream.fragment)).toBe(true);
+    expect(Object.isFrozen(stream.fragment?.content)).toBe(true);
+    expect(Object.isFrozen(stream.fragment?.content[0])).toBe(true);
+
+    // 只读：外部改写被冻结对象拒绝，共享残篇内容不变。
+    const mutateSucceeded = Reflect.set(
+      (stream.fragment as unknown as { content: Array<{ text: string }> }).content[0]!,
+      'text',
+      '被改写',
+    );
+    expect(mutateSucceeded).toBe(false);
+    expect(fragmentText(stream.fragment)).toBe('这件卡其色风衣很');
+
+    // 另一个进程经序列化拿到的是断流时刷出的这一版，而不是断开前的空版/旧版。
+    const archivedCopy = JSON.parse(JSON.stringify(stream.fragment)) as Message;
+    expect((archivedCopy.content[0] as TextBlock).text).toBe('这件卡其色风衣很');
+    expect((archivedCopy.content[0] as TextBlock).text).not.toContain('这件这件');
+
+    // 残篇是当前累积副本的分离快照，不是活的内部快照本身。
+    expect(stream.fragment).not.toBe(stream.currentMessage);
+
+    // 续接：新的一轮重新请求，模型从头完整作答（前缀与上一轮半句重叠）。
+    const resumedTexts = ['这件', '卡其色', '风衣', '非常', '适合', '您'];
+    const resumedEvents = textTurnEvents({ id: 'msg_mall_resume_02', texts: resumedTexts, complete: true });
+    const resumed = MessageStream.fromReadableStream(new Response(newlineJsonBody(resumedEvents)).body!);
+    const resumedTextSnapshots: string[] = [];
+    resumed.on('text', (_delta, textSnapshot) => resumedTextSnapshots.push(textSnapshot));
+
+    expect(resumed.fragment).toBeUndefined();
+    const finalMessage = await resumed.finalMessage();
+
+    // 收尾成功的轮次不再返回残篇；新一轮副本已重置，delta 各计一次。
+    expect(resumed.fragment).toBeUndefined();
+    expect(finalMessage.id).toBe('msg_mall_resume_02');
+    expect(resumedTextSnapshots).toEqual([
+      '这件',
+      '这件卡其色',
+      '这件卡其色风衣',
+      '这件卡其色风衣非常',
+      '这件卡其色风衣非常适合',
+      '这件卡其色风衣非常适合您',
+    ]);
+    expect(await resumed.finalText()).toBe('这件卡其色风衣非常适合您');
+
+    // 上一轮已展示的半句保存在旧残篇里，不被新一轮重扫或重复计入。
+    expect(fragmentText(stream.fragment)).toBe('这件卡其色风衣很');
+    expect(JSON.parse(JSON.stringify(stream.fragment))).toEqual(archivedCopy);
+  });
+
+  it('flushes the fragment when the transport closes early without message_stop', async () => {
+    const events = textTurnEvents({ id: 'msg_mall_eof_03', texts: ['试', '衣', '间'] });
+    const stream = MessageStream.fromReadableStream(new Response(newlineJsonBody(events)).body!);
+
+    // 对端提前关闭、SSE 读取正常 EOF：整轮流式结束，但没有收尾的完整消息。
+    await stream.done();
+
+    expect(stream.receivedMessages).toHaveLength(0);
+    expect(fragmentText(stream.fragment)).toBe('试衣间');
+    expect(Object.isFrozen(stream.fragment)).toBe(true);
+    await expect(stream.finalMessage()).rejects.toThrow('stream ended without producing a Message');
+  });
+
+  it('captures the displayed prefix when the consumer breaks and aborts the stream', async () => {
+    const { fetch, handleStreamEvents } = mockFetch();
+    const anthropic = new Anthropic({ apiKey: '...', fetch });
+
+    handleStreamEvents(textTurnEvents({ id: 'msg_mall_abort_04', texts: ['导购', '建议', '您试', '穿'] }));
+
+    const stream = anthropic.messages.stream({
+      max_tokens: 1024,
+      model: 'claude-opus-4-8',
+      messages: [{ role: 'user', content: '帮我挑一件适合试衣间的风衣' }],
+    });
+
+    for await (const event of stream) {
+      if (
+        event.type === 'content_block_delta' &&
+        event.delta.type === 'text_delta' &&
+        event.delta.text === '导购'
+      ) {
+        break;
+      }
+    }
+
+    await expect(stream.done()).rejects.toThrow(APIUserAbortError);
+    expect(stream.aborted).toBe(true);
+
+    const captured = fragmentText(stream.fragment);
+    expect(['导购', '导购建议', '导购建议您试', '导购建议您试穿']).toContain(captured);
+    expect(captured).not.toContain('导购导购');
+    expect(Object.isFrozen(stream.fragment)).toBe(true);
   });
 });

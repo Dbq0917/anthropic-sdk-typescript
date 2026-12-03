@@ -22,7 +22,12 @@ import { maybeParseMessage, type ParsedMessage } from './parser';
 import { startMessagesStreamSpan } from './internal/messages-request';
 import { recordStreamedMessageContent } from './internal/tracing';
 import type { MessagesCreateSpan } from './internal/tracing/types';
-import { JSON_BUF_PROPERTY, withLazyInput } from '../internal/message-stream-utils';
+import {
+  JSON_BUF_PROPERTY,
+  withLazyInput,
+  freezeMessageSnapshot,
+  type DeepReadonly,
+} from '../internal/message-stream-utils';
 
 export interface MessageStreamEvents<ParsedT = null> {
   connect: () => void;
@@ -53,10 +58,25 @@ function tracksToolInput(content: ContentBlock): content is TracksToolInput {
   return content.type === 'tool_use' || content.type === 'server_tool_use';
 }
 
+/**
+ * The unfinished assistant message held in the accumulation buffer when a turn
+ * ends before `message_stop` — a dropped connection, an abort, or an early
+ * transport close.
+ *
+ * A fragment is a detached, deeply-frozen copy of the accumulator's current
+ * snapshot. The frontend renderer and the archive can share one stable
+ * read-only reference (and serialize it to another process) without touching
+ * the live stream state. It is `undefined` at the start of every turn and
+ * once a turn completes with `message_stop`.
+ */
+export type MessageFragment = DeepReadonly<Message>;
+
 export class MessageStream<ParsedT = null> implements AsyncIterable<MessageStreamEvent> {
   messages: MessageParam[] = [];
   receivedMessages: ParsedMessage<ParsedT>[] = [];
   #currentMessageSnapshot: Message | undefined;
+  #fragment: MessageFragment | undefined;
+  #turnCompleted = false;
   #params: MessageCreateParams | null = null;
 
   controller: AbortController = new AbortController();
@@ -382,6 +402,20 @@ export class MessageStream<ParsedT = null> implements AsyncIterable<MessageStrea
     return this.#currentMessageSnapshot;
   }
 
+  /**
+   * The read-only residual of the current turn's accumulated reply, captured
+   * only when the turn ends before `message_stop` (the connection broke, the
+   * stream was aborted, or the transport closed early).
+   *
+   * Returns `undefined` while a turn is still streaming and after a turn has
+   * completed successfully; every new turn resets it. The value is a frozen,
+   * detached snapshot of the accumulator's single current copy — it is not
+   * rebuilt by re-scanning the event stream.
+   */
+  get fragment(): MessageFragment | undefined {
+    return this.#fragment;
+  }
+
   #getFinalMessage(): ParsedMessage<ParsedT> {
     if (this.receivedMessages.length === 0) {
       throw new AnthropicError('stream ended without producing a Message with role=assistant');
@@ -434,8 +468,10 @@ export class MessageStream<ParsedT = null> implements AsyncIterable<MessageStrea
     }
     if (error instanceof APIUserAbortError) {
       this.#aborted = true;
+      this.#captureFragment();
       return this._emit('abort', error);
     }
+    this.#captureFragment();
     if (error instanceof AnthropicError) {
       return this._emit('error', error);
     }
@@ -506,6 +542,31 @@ export class MessageStream<ParsedT = null> implements AsyncIterable<MessageStrea
   #beginRequest() {
     if (this.ended) return;
     this.#currentMessageSnapshot = undefined;
+    // Each turn starts from an empty copy: a residual fragment from a previous
+    // broken turn must never leak into the new turn's snapshot.
+    this.#fragment = undefined;
+    this.#turnCompleted = false;
+  }
+
+  /**
+   * Flush the accumulator's current copy as the published read-only fragment.
+   *
+   * The incremental accumulator has already folded every delta exactly once
+   * into `#currentMessageSnapshot`; this only detaches and freezes that one
+   * current copy. It never replays events or rescans `receivedMessages`.
+   */
+  #captureFragment() {
+    if (this.#fragment !== undefined) return;
+    const snapshot = this.#currentMessageSnapshot;
+    if (snapshot === undefined) return;
+    // Capturing must never replace the stream's own error/end handling with a
+    // throw (e.g. materializing a partial tool-input getter); degrade to no
+    // fragment rather than leaving `done()` unsettled.
+    try {
+      this.#fragment = freezeMessageSnapshot(snapshot);
+    } catch {
+      this.#fragment = undefined;
+    }
   }
   #addStreamEvent(event: MessageStreamEvent) {
     if (this.ended) return;
@@ -554,6 +615,7 @@ export class MessageStream<ParsedT = null> implements AsyncIterable<MessageStrea
         break;
       }
       case 'message_stop': {
+        this.#turnCompleted = true;
         if (this.#client && this.#span && this.#params) {
           recordStreamedMessageContent(this.#client, this.#span, this.#params, messageSnapshot);
         }
@@ -584,6 +646,15 @@ export class MessageStream<ParsedT = null> implements AsyncIterable<MessageStrea
     const snapshot = this.#currentMessageSnapshot;
     if (!snapshot) {
       throw new AnthropicError(`request ended without sending any chunks`);
+    }
+    if (this.#turnCompleted) {
+      // A finalized turn must not surface a residual fragment.
+      this.#fragment = undefined;
+    } else {
+      // The transport closed before `message_stop` (a dropped connection the
+      // SSE reader saw as EOF): flush the buffered half-reply before the live
+      // snapshot is discarded, so archive and frontend can still read it.
+      this.#captureFragment();
     }
     this.#currentMessageSnapshot = undefined;
     return maybeParseMessage(snapshot, this.#params, { logger: this.#logger });
